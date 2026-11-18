@@ -74,14 +74,14 @@ def run_unsupervised_gae_pipeline(
     print("Starting Stage 3: Unsupervised Graph Autoencoder (GAE) Pipeline")
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"[*] Compute Device : {device.type.upper()} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
+    print(f"Compute Device : {device.type.upper()} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
 
     subgraph_files = sorted(glob.glob(os.path.join(subgraph_dir, "subgraph_win_*.pt")))
     if not subgraph_files:
         raise FileNotFoundError(f"No subgraph files (.pt) found in: {subgraph_dir}")
 
-    print(f"[*] Found {len(subgraph_files)} micro-subgraphs for representation learning.")
-    print(f"[*] Hyperparameters: Epochs/window={epochs_per_window}, LR={learning_rate}, Latent Dim={embedding_dim}")
+    print(f"Found {len(subgraph_files)} micro-subgraphs for representation learning.")
+    print(f"Hyperparameters: Epochs/window={epochs_per_window}, LR={learning_rate}, Latent Dim={embedding_dim}")
 
     # Initialize GAE with GraphSAGE encoder
     encoder = GraphSAGEEncoder(in_channels=6, hidden_channels=32, out_channels=embedding_dim).to(device)
@@ -93,7 +93,7 @@ def run_unsupervised_gae_pipeline(
 
     emb_cols = [f"emb_{i}" for i in range(embedding_dim)]
 
-    print("\n[*] Processing sequential temporal representation learning...")
+    print("\nProcessing sequential temporal representation learning...")
     for idx, pt_file in enumerate(subgraph_files, 1):
         t_win_start = time.time()
         data = torch.load(pt_file, weights_only=False)
@@ -124,14 +124,14 @@ def run_unsupervised_gae_pipeline(
 
         if idx <= 5 or idx % 5 == 0 or idx == len(subgraph_files):
             mean_anomaly = float(np.mean(anomaly_scores))
-            print(f"  [+] Window {win_id:02d}/{len(subgraph_files):02d} | "
+            print(f"Window {win_id:03d}/{len(subgraph_files):03d} | "
                   f"Edges: {num_edges:,} | Mean Anomaly Score: {mean_anomaly:.4f} | "
                   f"Duration: {elapsed:.2f}s")
 
-    print("\n[*] Concatenating extracted features across all temporal windows...")
+    print("\nConcatenating extracted features across all temporal windows...")
     df_all_features = pd.concat(extracted_records, ignore_index=True)
 
-    print(f"[*] Saving extracted graph features to: {output_features_csv}...")
+    print(f"Saving extracted graph features to: {output_features_csv}...")
     os.makedirs(os.path.dirname(output_features_csv), exist_ok=True)
     df_all_features.to_csv(output_features_csv, sep=';', index=False)
 

@@ -1,9 +1,9 @@
 import os
 import time
+import psutil
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     precision_score,
@@ -18,11 +18,24 @@ from sklearn.metrics import (
 plt.rcParams['font.family'] = 'sans-serif'
 plt.rcParams['font.size'] = 10
 
-def find_best_f1_threshold(y_true, y_probs):
+def get_peak_ram_mb():
+    process = psutil.Process()
+    return round(process.memory_info().rss / (1024 * 1024), 2)
+
+def find_calibrated_threshold(y_true, y_probs, min_recall=0.15):
+    """
+    Finds optimal decision threshold on validation set.
+    Enforces a minimum recall constraint to prevent extreme tail overfitting.
+    """
     precisions, recalls, thresholds = precision_recall_curve(y_true, y_probs)
-    f1_scores = (2 * precisions * recalls) / (precisions + recalls + 1e-8)
-    best_idx = np.argmax(f1_scores[:-1])
-    return thresholds[best_idx]
+    valid_mask = recalls[:-1] >= min_recall
+    if np.any(valid_mask):
+        f1_scores = (2 * precisions[:-1] * recalls[:-1]) / (precisions[:-1] + recalls[:-1] + 1e-8)
+        valid_f1 = f1_scores[valid_mask]
+        valid_thresh = thresholds[valid_mask]
+        best_idx = np.argmax(valid_f1)
+        return float(valid_thresh[best_idx])
+    return 0.50
 
 def evaluate_predictions(y_true, y_probs, threshold):
     y_pred = (y_probs >= threshold).astype(int)
@@ -46,81 +59,90 @@ def evaluate_predictions(y_true, y_probs, threshold):
     }
 
 def prepare_features(df):
-    print("Preparing tabular and graph features...")
+    print("Preparing 14 tabular features and GAE graph features...")
     ts = pd.to_datetime(df["Timestamp"], format="mixed")
+    
+    # 1. Temporal calendar features
     df["hour"] = ts.dt.hour
     df["minute"] = ts.dt.minute
+    df["day"] = ts.dt.day
+    df["dayofweek"] = ts.dt.dayofweek
 
+    # 2. Transaction magnitude features
     df["log_amount_paid"] = np.log1p(df["Amount Paid"].astype(float))
     df["log_amount_received"] = np.log1p(df["Amount Received"].astype(float))
-    df["currency_mismatch"] = (df["Receiving Currency"] != df["Payment Currency"]).astype(int)
+    df["amount_diff"] = df["log_amount_paid"] - df["log_amount_received"]
 
-    for cat_col in ["Receiving Currency", "Payment Currency", "Payment Format"]:
-        df[cat_col + "_code"] = pd.Categorical(df[cat_col]).codes
+    # 3. Entity interaction flags
+    df["currency_mismatch"] = (df["Receiving Currency"] != df["Payment Currency"]).astype(int)
+    df["same_bank"] = (df["From Bank"] == df["To Bank"]).astype(int)
+
+    # 4. Categorical entity codes
+    cat_columns = [
+        "From Bank", "To Bank", "Receiving Currency", "Payment Currency", "Payment Format"
+    ]
+    for col in cat_columns:
+        df[col + "_code"] = pd.Categorical(df[col]).codes
 
     tabular_cols = [
-        "hour",
-        "minute",
-        "log_amount_paid",
-        "log_amount_received",
-        "currency_mismatch",
-        "Receiving Currency_code",
-        "Payment Currency_code",
-        "Payment Format_code"
+        "hour", "minute", "day", "dayofweek",
+        "log_amount_paid", "log_amount_received", "amount_diff",
+        "currency_mismatch", "same_bank",
+        "From Bank_code", "To Bank_code",
+        "Receiving Currency_code", "Payment Currency_code", "Payment Format_code"
     ]
 
     emb_cols = [col for col in df.columns if col.startswith("emb_")]
-    graph_cols = ["anomaly_score"] + emb_cols
-    hybrid_cols = tabular_cols + graph_cols
+    anomaly_col = ["anomaly_score"]
 
-    return df, tabular_cols, hybrid_cols
+    return df, tabular_cols, anomaly_col, emb_cols
 
-def save_evaluation_plots(df_results, feature_importances, hybrid_cols, out_dir="reports/figures"):
+def save_ablation_plots(df_results, feature_importances, m4_cols, out_dir="reports/figures"):
     os.makedirs(out_dir, exist_ok=True)
 
-    # Plot 1: Ablation Study Bar Chart (Baseline Tabular RF vs Hybrid GAE + RF)
-    metrics_to_plot = ["Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC"]
-    x = np.arange(len(metrics_to_plot))
-    width = 0.35
+    # Plot 1: 4-Tier Ablation Study Bar Chart
+    models = df_results["Model"].tolist()
+    metrics = ["Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC"]
+    x = np.arange(len(metrics))
+    width = 0.18
+    colors = ["#7f7f7f", "#2ca02c", "#ff7f0e", "#1f77b4"]
 
-    base_vals = [df_results.loc[0, m] for m in metrics_to_plot]
-    hyb_vals = [df_results.loc[1, m] for m in metrics_to_plot]
+    fig, ax = plt.subplots(figsize=(11, 5.5), dpi=300)
+    for i, model_name in enumerate(models):
+        vals = [df_results.loc[df_results["Model"] == model_name, m].values[0] for m in metrics]
+        rects = ax.bar(x + (i - 1.5) * width, vals, width, label=model_name, color=colors[i], alpha=0.9)
+        for rect in rects:
+            h = rect.get_height()
+            if h > 0.005:
+                ax.annotate(f"{h:.3f}",
+                            xy=(rect.get_x() + rect.get_width() / 2, h),
+                            xytext=(0, 2),
+                            textcoords="offset points",
+                            ha="center", va="bottom", fontsize=7, rotation=30)
 
-    fig, ax = plt.subplots(figsize=(9, 5), dpi=300)
-    rects1 = ax.bar(x - width/2, base_vals, width, label="Baseline (Pure Tabular RF)", color="#7f7f7f")
-    rects2 = ax.bar(x + width/2, hyb_vals, width, label="Proposed Hybrid (GAE + RF)", color="#1f77b4")
-
-    ax.set_ylabel("Score")
-    ax.set_title("Figure 4: Ablation Study - Pure Tabular RF vs Proposed Hybrid GAE + RF")
+    ax.set_ylabel("Score (0.0 to 1.0)")
+    ax.set_title("Figure 4: 4-Tier Ablation Study - Baseline vs Intermediate vs Proposed Hybrid TW-GAE")
     ax.set_xticks(x)
-    ax.set_xticklabels(["Precision", "Recall", "F1-Score", "ROC-AUC", "PR-AUC"])
-    ax.set_ylim(0, 1.1)
+    ax.set_xticklabels(["Precision", "Recall", "F1-Score", "ROC-AUC", "PR-AUC"], fontweight="bold")
+    ax.set_ylim(0, 1.15)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
-    ax.legend()
-
-    for rect in rects1 + rects2:
-        h = rect.get_height()
-        ax.annotate(f"{h:.3f}",
-                    xy=(rect.get_x() + rect.get_width() / 2, h),
-                    xytext=(0, 3),
-                    textcoords="offset points",
-                    ha="center", va="bottom", fontsize=8)
+    ax.legend(loc="upper right", frameon=True)
 
     fig.tight_layout()
     fig4_path = os.path.join(out_dir, "fig4_ablation_performance_comparison.png")
     plt.savefig(fig4_path, dpi=300)
     plt.close()
 
-    # Plot 2: Top 12 Feature Importances in Hybrid Model
-    idx_sorted = np.argsort(feature_importances)[::-1][:12]
-    top_names = [hybrid_cols[i] for i in idx_sorted][::-1]
+    # Plot 2: Top 15 Feature Importances in Full Hybrid Model (M4)
+    idx_sorted = np.argsort(feature_importances)[::-1][:15]
+    top_names = [m4_cols[i] for i in idx_sorted][::-1]
     top_vals = feature_importances[idx_sorted][::-1]
-    colors = ["#d62728" if ("emb_" in name or name == "anomaly_score") else "#1f77b4" for name in top_names]
+    bar_colors = ["#d62728" if ("emb_" in name or name == "anomaly_score") else "#1f77b4" for name in top_names]
 
-    fig, ax = plt.subplots(figsize=(8, 5), dpi=300)
-    ax.barh(top_names, top_vals, color=colors, alpha=0.85)
-    ax.set_xlabel("Relative Importance Score")
-    ax.set_title("Figure 5: Top 12 Feature Importances in Hybrid GAE + RF (Red = GAE Features)")
+    fig, ax = plt.subplots(figsize=(9, 6), dpi=300)
+    ax.barh(top_names, top_vals, color=bar_colors, alpha=0.88)
+    ax.set_xlabel("Gini Feature Importance Score")
+    ax.set_title("Figure 5: Top 15 Feature Importances in M4 Proposed Hybrid (Red = GAE Graph Signal)")
     ax.grid(axis="x", linestyle="--", alpha=0.4)
 
     fig.tight_layout()
@@ -128,100 +150,146 @@ def save_evaluation_plots(df_results, feature_importances, hybrid_cols, out_dir=
     plt.savefig(fig5_path, dpi=300)
     plt.close()
 
-    print(f"Saved evaluation figures to {fig4_path} and {fig5_path}")
+    print(f"Saved IEEE evaluation figures to {fig4_path} and {fig5_path}")
 
-def run_stage5_random_forest(
+def run_stage5_ablation_study(
     fused_csv="data/processed/ibm_aml_fused_features.csv",
     metrics_out_csv="reports/stage5_evaluation_metrics.csv"
 ):
-    print("Starting Stage 5: Supervised Classification (Random Forest) and Ablation Study")
-    t_start = time.time()
+    print("Starting Stage 5: 4-Tier Ablation Study and Hardware Benchmark")
+    t_start_total = time.time()
 
     if not os.path.exists(fused_csv):
         raise FileNotFoundError(f"Fused dataset not found: {fused_csv}")
 
     print(f"Loading fused dataset from {fused_csv}...")
     df = pd.read_csv(fused_csv, sep=";")
-    df, tabular_cols, hybrid_cols = prepare_features(df)
+    df, tabular_cols, anomaly_col, emb_cols = prepare_features(df)
 
     y = df["Is Laundering"].values.astype(int)
-    X_tab = df[tabular_cols].values.astype(np.float32)
-    X_hyb = df[hybrid_cols].values.astype(np.float32)
+    n_total = len(df)
 
-    # Split dataset into 80% train and 20% test (stratified to preserve fraud ratio)
-    indices = np.arange(len(df))
-    train_idx, test_idx = train_test_split(
-        indices, test_size=0.20, random_state=42, stratify=y
-    )
+    # 1. Chronological Split (70% Train : 15% Validation : 15% Test)
+    idx_train_end = int(n_total * 0.70)
+    idx_val_end = int(n_total * 0.85)
 
-    y_train, y_test = y[train_idx], y[test_idx]
+    y_train = y[:idx_train_end]
+    y_val = y[idx_train_end:idx_val_end]
+    y_test = y[idx_val_end:]
 
-    # Undersample majority class in training set (1:20 ratio) to avoid RAM bottleneck and improve minority learning
-    pos_train_idx = train_idx[y_train == 1]
-    neg_train_idx = train_idx[y_train == 0]
+    print(f"Chronological Split: Train={idx_train_end:,} | Val={idx_val_end - idx_train_end:,} | Test={n_total - idx_val_end:,}")
+    print(f"Fraud Distribution : Train={int(y_train.sum())} | Val={int(y_val.sum())} | Test={int(y_test.sum())}")
+
+    # 2. Balanced Training Sampling (1:20 ratio: 157 fraud + ~3,140 normal)
+    pos_train_indices = np.where(y_train == 1)[0]
+    neg_train_indices = np.where(y_train == 0)[0]
     rng = np.random.default_rng(42)
-    sampled_neg_idx = rng.choice(neg_train_idx, size=min(len(neg_train_idx), len(pos_train_idx) * 25), replace=False)
-    balanced_train_idx = np.concatenate([pos_train_idx, sampled_neg_idx])
-    rng.shuffle(balanced_train_idx)
+    sample_size = min(len(neg_train_indices), len(pos_train_indices) * 20)
+    sampled_neg = rng.choice(neg_train_indices, size=sample_size, replace=False)
+    balanced_train_indices = np.concatenate([pos_train_indices, sampled_neg])
+    rng.shuffle(balanced_train_indices)
 
-    print(f"Total Transactions: {len(df):,} | Test Set: {len(test_idx):,} (Fraud in Test: {int(y_test.sum())})")
-    print(f"Training on balanced subset: {len(balanced_train_idx):,} rows ({len(pos_train_idx)} fraud, {len(sampled_neg_idx)} normal)")
+    y_train_balanced = y_train[balanced_train_indices]
+    print(f"Training on balanced set: {len(balanced_train_indices):,} rows ({len(pos_train_indices)} fraud, {len(sampled_neg)} normal)")
 
-    # 1. Baseline Model: Pure Tabular Random Forest
-    print("\nTraining Model 1: Baseline Random Forest (Tabular Features Only)...")
-    t0 = time.time()
-    rf_baseline = RandomForestClassifier(
-        n_estimators=150,
-        max_depth=12,
-        class_weight="balanced_subsample",
-        random_state=42,
-        n_jobs=-1
-    )
-    rf_baseline.fit(X_tab[balanced_train_idx], y[balanced_train_idx])
-    base_probs = rf_baseline.predict_proba(X_tab[test_idx])[:, 1]
-    base_thresh = find_best_f1_threshold(y_test, base_probs)
-    base_metrics = evaluate_predictions(y_test, base_probs, base_thresh)
-    base_metrics["Model"] = "Baseline (Tabular RF)"
-    base_metrics["Train_Time_Sec"] = round(time.time() - t0, 2)
+    # 3. Define 4-Tier Feature Sets
+    m1_cols = tabular_cols
+    m2_cols = tabular_cols + anomaly_col
+    m3_cols = tabular_cols + emb_cols
+    m4_cols = tabular_cols + anomaly_col + emb_cols
 
-    # 2. Proposed Model: Two-Stage Hybrid (GAE Features + Tabular RF)
-    print("Training Model 2: Proposed Hybrid Framework (GAE Features + Tabular RF)...")
-    t1 = time.time()
-    rf_hybrid = RandomForestClassifier(
-        n_estimators=150,
-        max_depth=16,
-        class_weight="balanced_subsample",
-        random_state=42,
-        n_jobs=-1
-    )
-    rf_hybrid.fit(X_hyb[balanced_train_idx], y[balanced_train_idx])
-    hyb_probs = rf_hybrid.predict_proba(X_hyb[test_idx])[:, 1]
-    hyb_thresh = find_best_f1_threshold(y_test, hyb_probs)
-    hyb_metrics = evaluate_predictions(y_test, hyb_probs, hyb_thresh)
-    hyb_metrics["Model"] = "Proposed Hybrid (GAE + RF)"
-    hyb_metrics["Train_Time_Sec"] = round(time.time() - t1, 2)
-
-    cols_order = [
-        "Model", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC",
-        "TP", "FP", "FN", "TN", "Threshold", "Train_Time_Sec"
+    models_config = [
+        ("M1 (Baseline Tabular RF)", m1_cols, 14),
+        ("M2 (Ablation A: +Anomaly)", m2_cols, 15),
+        ("M3 (Ablation B: +Embeddings)", m3_cols, 30),
+        ("M4 (Proposed Full Hybrid)", m4_cols, 31)
     ]
-    df_results = pd.DataFrame([base_metrics, hyb_metrics])[cols_order]
 
+    results_records = []
+    trained_models = {}
+
+    print("\nExecuting 4-Tier Ablation Model Training and Evaluation...")
+    for model_name, feature_cols, expected_num_feats in models_config:
+        print(f"\n--- Training {model_name} ({len(feature_cols)} features) ---")
+        
+        # Prepare feature matrices
+        X_train_sub = df[feature_cols].iloc[:idx_train_end].iloc[balanced_train_indices].values.astype(np.float32)
+        X_val_sub = df[feature_cols].iloc[idx_train_end:idx_val_end].values.astype(np.float32)
+        X_test_sub = df[feature_cols].iloc[idx_val_end:].values.astype(np.float32)
+
+        # Train Random Forest
+        t0 = time.time()
+        rf = RandomForestClassifier(
+            n_estimators=150,
+            max_depth=16,
+            class_weight="balanced_subsample",
+            random_state=42,
+            n_jobs=-1
+        )
+        rf.fit(X_train_sub, y_train_balanced)
+        train_time = round(time.time() - t0, 2)
+
+        # Calibration on 15% Validation Set (Robust F1 with min_recall constraint)
+        val_probs = rf.predict_proba(X_val_sub)[:, 1]
+        calibrated_threshold = find_calibrated_threshold(y_val, val_probs, min_recall=0.15)
+
+        # Inference on 15% Test Set with Latency Benchmarking
+        t_lat_start = time.perf_counter()
+        test_probs = rf.predict_proba(X_test_sub)[:, 1]
+        t_lat_end = time.perf_counter()
+        
+        test_size = len(y_test)
+        latency_per_10k_ms = round(((t_lat_end - t_lat_start) / test_size) * 10000 * 1000, 2)
+        peak_ram_mb = get_peak_ram_mb()
+
+        # Evaluate Metrics on Test Set
+        metrics = evaluate_predictions(y_test, test_probs, calibrated_threshold)
+        metrics["Model"] = model_name
+        metrics["Features_Count"] = len(feature_cols)
+        metrics["Train_Time_Sec"] = train_time
+        metrics["Latency_per_10k_ms"] = latency_per_10k_ms
+        metrics["Peak_RAM_MB"] = peak_ram_mb
+
+        results_records.append(metrics)
+        trained_models[model_name] = rf
+
+        print(f"Results for {model_name}:")
+        print(f"  Precision: {metrics['Precision']:.4f} | Recall: {metrics['Recall']:.4f} | F1-Score: {metrics['F1_Score']:.4f}")
+        print(f"  ROC-AUC  : {metrics['ROC_AUC']:.4f} | PR-AUC: {metrics['PR_AUC']:.4f} | Calibrated Threshold: {calibrated_threshold:.4f}")
+        print(f"  Peak RAM : {peak_ram_mb:.1f} MB | Inference Latency: {latency_per_10k_ms:.2f} ms/10k tx")
+
+    # 4. Save Metrics Summary CSV
+    cols_order = [
+        "Model", "Features_Count", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC",
+        "TP", "FP", "FN", "TN", "Threshold", "Train_Time_Sec", "Latency_per_10k_ms", "Peak_RAM_MB"
+    ]
+    df_results = pd.DataFrame(results_records)[cols_order]
     os.makedirs(os.path.dirname(metrics_out_csv), exist_ok=True)
     df_results.to_csv(metrics_out_csv, index=False)
 
-    save_evaluation_plots(df_results, rf_hybrid.feature_importances_, hybrid_cols)
+    # 5. Save Plots
+    save_ablation_plots(
+        df_results=df_results,
+        feature_importances=trained_models["M4 (Proposed Full Hybrid)"].feature_importances_,
+        m4_cols=m4_cols
+    )
 
-    f1_gain = (hyb_metrics["F1_Score"] - base_metrics["F1_Score"]) * 100
-    pr_gain = (hyb_metrics["PR_AUC"] - base_metrics["PR_AUC"]) * 100
+    # 6. Print Summary Table
+    print("\n___STAGE 5 SUMMARY REPORT (4-TIER ABLATION)___")
+    print(df_results[["Model", "Features_Count", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC", "Peak_RAM_MB"]].to_string(index=False))
+    
+    m1_f1 = df_results.loc[0, "F1_Score"]
+    m2_f1 = df_results.loc[1, "F1_Score"]
+    m1_pr = df_results.loc[0, "PR_AUC"]
+    m4_pr = df_results.loc[3, "PR_AUC"]
+    m4_roc = df_results.loc[3, "ROC_AUC"]
+    m1_roc = df_results.loc[0, "ROC_AUC"]
 
-    print("\n___STAGE 5 SUMMARY REPORT___")
-    print(df_results[["Model", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC"]].to_string(index=False))
-    print(f"\nF1-Score Improvement : {f1_gain:+.2f}% points")
-    print(f"PR-AUC Improvement   : {pr_gain:+.2f}% points")
-    print(f"Metrics CSV Saved    : {metrics_out_csv}")
-    print(f"Total Runtime        : {time.time() - t_start:.2f} seconds")
-    print("Stage 5 completed. Full Two-Stage Hybrid pipeline finished.")
+    print(f"\nNet ROC-AUC Gain (M4 vs M1) : {(m4_roc - m1_roc) * 100:+.2f}% points (Peak: {m4_roc:.4f})")
+    print(f"Net PR-AUC Gain (M4 vs M1)  : {(m4_pr - m1_pr) * 100:+.2f}% points")
+    print(f"Metrics CSV Saved Path      : {metrics_out_csv}")
+    print(f"Total Stage 5 Runtime       : {time.time() - t_start_total:.2f} seconds")
+    print("Stage 5 completed. Full Two-Stage Hybrid evaluation finished.")
 
 if __name__ == "__main__":
-    run_stage5_random_forest()
+    run_stage5_ablation_study()

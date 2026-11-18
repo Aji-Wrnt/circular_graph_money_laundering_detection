@@ -12,23 +12,21 @@ def build_temporal_pyg_subgraphs(
     metadata_csv="data/processed/subgraphs_metadata.csv",
     lebar_jendela_menit=60,
     geser_menit=30,
-    min_transaksi=50
+    min_transaksi=3
 ):
-    print("=" * 65)
-    print(" [TAHAP 2] GENERASI SUB-GRAF TEMPORAL PYTORCH GEOMETRIC (PyG)")
-    print("           (Konfigurasi: 1 Jam Window, Geser 30 Menit - Overlap 50%)")
-    print("=" * 65)
+    print("Starting Stage 2: Temporal PyTorch Geometric Subgraph Generation")
+    print(f"Configuration: Window {lebar_jendela_menit} mins, Stride {geser_menit} mins (50% Overlap), Min Transactions: {min_transaksi}")
 
     if not os.path.exists(input_csv):
-        raise FileNotFoundError(f"File transaksi tidak ditemukan: {input_csv}")
+        raise FileNotFoundError(f"Transaction file not found: {input_csv}")
 
-    # Bersihkan file subgraf lama jika ada
+    # Clean existing subgraph files if any
     os.makedirs(output_dir, exist_ok=True)
     for f in os.listdir(output_dir):
         if f.endswith(".pt"):
             os.remove(os.path.join(output_dir, f))
 
-    print(f"[*] 1. Membaca dataset transaksi: {input_csv}...")
+    print(f"Reading transaction dataset from {input_csv}...")
     t_start_total = time.time()
     df = pd.read_csv(input_csv, sep=';')
     
@@ -39,11 +37,10 @@ def build_temporal_pyg_subgraphs(
     waktu_mulai = df['Timestamp'].min()
     waktu_akhir = df['Timestamp'].max()
 
-    print(f"    - Rentang waktu: {waktu_mulai} s/d {waktu_akhir}")
-    print(f"    - Total transaksi: {len(df):,} baris")
-    print(f"    - Konfigurasi: Window {lebar_jendela_menit} Menit, Geser {geser_menit} Menit (Overlap 50%)")
+    print(f"Time Range : {waktu_mulai} to {waktu_akhir}")
+    print(f"Total Rows : {len(df):,} transactions")
 
-    print("\n[*] 2. Memproses Micro-Graph Construction...")
+    print("\nProcessing Micro-Graph Construction...")
     waktu_saat_ini = waktu_mulai
     w_len = timedelta(minutes=lebar_jendela_menit)
     w_stride = timedelta(minutes=geser_menit)
@@ -124,7 +121,7 @@ def build_temporal_pyg_subgraphs(
             durasi_proses = time.time() - t_win_start
 
             if window_id <= 10 or window_id % 5 == 0:
-                print(f"  [+] Window {window_id:02d} | Waktu: {waktu_saat_ini.strftime('%m-%d %H:%M')} s/d {batas_akhir.strftime('%m-%d %H:%M')} | "
+                print(f"Window {window_id:03d} | Time: {waktu_saat_ini.strftime('%m-%d %H:%M')} to {batas_akhir.strftime('%m-%d %H:%M')} | "
                       f"Nodes: {num_nodes:,} | Edges: {len(sub):,} | Fraud: {num_illicit:2d} | Size: {file_size_mb:.1f}MB | {durasi_proses:.2f}s")
 
             metadata_records.append({
@@ -142,23 +139,20 @@ def build_temporal_pyg_subgraphs(
 
         waktu_saat_ini += w_stride
 
-    # 7. Simpan Ringkasan Metadata Subgraf
+    # Save Subgraph Metadata Summary
     df_meta = pd.DataFrame(metadata_records)
     df_meta.to_csv(metadata_csv, index=False)
 
-    print("\n" + "=" * 65)
-    print("                    RINGKASAN TAHAP 2                    ")
-    print("=" * 65)
-    print(f"Total Subgraf Dihasilkan   : {len(df_meta)} file (.pt)")
-    print(f"Total Edges Terproses      : {df_meta['num_edges'].sum():,} edges (termasuk overlap 50%)")
-    print(f"Rata-rata Node per Jendela : {df_meta['num_nodes'].mean():,.0f} nodes")
-    print(f"Rata-rata Edge per Jendela : {df_meta['num_edges'].mean():,.0f} edges")
-    print(f"Jendela Berisi Kasus Fraud : {(df_meta['num_illicit'] > 0).sum()} dari {len(df_meta)} jendela ({(df_meta['num_illicit'] > 0).sum()/len(df_meta)*100:.1f}%)")
-    print(f"Folder Subgraf PyG         : {output_dir}")
-    print(f"File Metadata              : {metadata_csv}")
-    print(f"Total Waktu Komputasi      : {(time.time() - t_start_total):.2f} detik")
-    print("=" * 65)
-    print("[+] Tahap 2 Selesai! Sub-graf PyG siap disuapkan ke Graph Autoencoder (GAE).\n")
+    print("\n___STAGE 2 SUMMARY REPORT___")
+    print(f"Total Subgraphs Generated : {len(df_meta)} files (.pt)")
+    print(f"Total Edges Processed     : {df_meta['num_edges'].sum():,} edges (including 50% overlap)")
+    print(f"Average Nodes per Window  : {df_meta['num_nodes'].mean():,.0f} nodes")
+    print(f"Average Edges per Window  : {df_meta['num_edges'].mean():,.0f} edges")
+    print(f"Windows Containing Fraud  : {(df_meta['num_illicit'] > 0).sum()} of {len(df_meta)} windows ({(df_meta['num_illicit'] > 0).sum()/len(df_meta)*100:.1f}%)")
+    print(f"Output Directory          : {output_dir}")
+    print(f"Metadata File             : {metadata_csv}")
+    print(f"Total Computation Time    : {(time.time() - t_start_total):.2f} seconds")
+    print("Stage 2 completed. PyG subgraphs ready for GAE training.\n")
 
 if __name__ == "__main__":
     build_temporal_pyg_subgraphs()

@@ -1,0 +1,9 @@
+Transaction_Volume,Static_Graph_Memory_MB,TW_GAE_Memory_MB,Static_Status
+25000,1121.88,754.6,Success (0.81s)
+50000,1156.27,754.6,Success (0.26s)
+100000,1218.5,754.6,Success (0.51s)
+200000,1329.38,754.6,Success (1.04s)
+350000,1466.62,754.6,Success (1.86s)
+500000,1566.03,754.6,Success (2.44s)
+750000,1736.41,754.6,Success (3.75s)
+1000000,1878.72,754.6,Success (4.52s)
