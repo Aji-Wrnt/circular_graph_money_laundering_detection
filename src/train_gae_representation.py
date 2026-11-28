@@ -5,14 +5,13 @@ import torch
 import numpy as np
 import pandas as pd
 from torch_geometric.nn import GAE, SAGEConv
-from torch_geometric.utils import negative_sampling
 
 class GraphSAGEEncoder(torch.nn.Module):
     """
     Two-layer GraphSAGE Encoder for Inductive Unsupervised Subgraph Representation Learning.
-    Maps local node topology and features (dim=6) to a dense latent space (dim=32).
+    Maps local node topology and features (dim=6) to a dense latent space (dim=16).
     """
-    def __init__(self, in_channels=6, hidden_channels=64, out_channels=32):
+    def __init__(self, in_channels=6, hidden_channels=32, out_channels=16):
         super().__init__()
         self.conv1 = SAGEConv(in_channels, hidden_channels)
         self.act1 = torch.nn.PReLU()
@@ -26,62 +25,36 @@ class GraphSAGEEncoder(torch.nn.Module):
         z = self.conv2(h, edge_index)
         return z
 
-def train_gae_on_subgraph(model, optimizer, data, device, epochs=25):
-    """
-    Trains the Graph Autoencoder on a single temporal micro-subgraph using unsupervised reconstruction loss.
-    """
-    model.train()
-    x = data.x.to(device)
-    pos_edge_index = data.edge_index.to(device)
-
-    for epoch in range(epochs):
-        optimizer.zero_grad()
-        z = model.encode(x, pos_edge_index)
-        loss = model.recon_loss(z, pos_edge_index)
-        loss.backward()
-        optimizer.step()
-
-    # Inference Mode: Extract Latent Embeddings & Reconstruction Anomaly Scores
-    model.eval()
-    with torch.no_grad():
-        z = model.encode(x, pos_edge_index)
-        
-        # Inner-product edge probability: sigma(z_u^T * z_v)
-        src = pos_edge_index[0]
-        dst = pos_edge_index[1]
-        z_src = z[src]
-        z_dst = z[dst]
-
-        dot_product = torch.sum(z_src * z_dst, dim=-1)
-        reconstructed_prob = torch.sigmoid(dot_product)
-        
-        # Reconstruction Error (Anomaly Score): 1.0 - reconstructed_prob
-        # For atypical / circular patterns, reconstruction error surges
-        anomaly_score = (1.0 - reconstructed_prob).cpu().numpy()
-
-        # Structural Edge Representation via Hadamard Product: z_u (*) z_v
-        edge_embedding = (z_src * z_dst).cpu().numpy()
-
-    return anomaly_score, edge_embedding
-
-def run_unsupervised_gae_pipeline(
+def run_two_pass_inductive_gae(
     subgraph_dir="data/processed/subgraphs",
     output_features_csv="data/processed/gae_extracted_features.csv",
-    epochs_per_window=25,
-    learning_rate=0.005,
+    train_ratio=0.70,
+    global_epochs=5,
+    learning_rate=0.002,
     embedding_dim=16
 ):
-    print("Starting Stage 3: Unsupervised Graph Autoencoder (GAE) Pipeline")
+    print("Starting Stage 3: Two-Pass Inductive Graph Autoencoder (GAE) Pipeline")
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Compute Device : {device.type.upper()} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
+    device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
+    print(f"Compute Device : {device.type.upper()} ({device_name})")
 
     subgraph_files = sorted(glob.glob(os.path.join(subgraph_dir, "subgraph_win_*.pt")))
-    if not subgraph_files:
+    total_windows = len(subgraph_files)
+    if total_windows == 0:
         raise FileNotFoundError(f"No subgraph files (.pt) found in: {subgraph_dir}")
 
-    print(f"Found {len(subgraph_files)} micro-subgraphs for representation learning.")
-    print(f"Hyperparameters: Epochs/window={epochs_per_window}, LR={learning_rate}, Latent Dim={embedding_dim}")
+    # Strict chronological partition: Pass 1 training strictly on the first 70% of windows
+    num_train_windows = max(1, int(total_windows * train_ratio))
+    train_files = subgraph_files[:num_train_windows]
+    eval_files = subgraph_files[num_train_windows:]
+
+    print(f"Total Temporal Windows        : {total_windows}")
+    print(f"Pass 1 Train Windows (First 70%): {len(train_files)} (Window 001 to {len(train_files):03d})")
+    print(f"Held-out Val/Test Windows (30%): {len(eval_files)} (Window {len(train_files)+1:03d} to {total_windows:03d})")
+    print(f"Global Training Epochs        : {global_epochs}")
+    print(f"Learning Rate                 : {learning_rate}")
+    print(f"Embedding Latent Dimension    : {embedding_dim}")
 
     # Initialize GAE with GraphSAGE encoder
     encoder = GraphSAGEEncoder(in_channels=6, hidden_channels=32, out_channels=embedding_dim).to(device)
@@ -89,44 +62,83 @@ def run_unsupervised_gae_pipeline(
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-5)
 
     total_start_time = time.time()
-    extracted_records = []
+
+    # --- PASS 1: GLOBAL TRAINING ON TRAIN WINDOWS ONLY (ANTI-LEAKAGE) ---
+    print("\n--- Executing Pass 1: Global Multi-Window Training (Train Windows Only) ---")
+    model.train()
+    for epoch in range(1, global_epochs + 1):
+        t_epoch_start = time.time()
+        epoch_losses = []
+
+        for pt_file in train_files:
+            data = torch.load(pt_file, weights_only=False)
+            x = data.x.to(device)
+            pos_edge_index = data.edge_index.to(device)
+
+            optimizer.zero_grad()
+            z = model.encode(x, pos_edge_index)
+            loss = model.recon_loss(z, pos_edge_index)
+            loss.backward()
+            optimizer.step()
+
+            epoch_losses.append(loss.item())
+
+        avg_loss = np.mean(epoch_losses)
+        epoch_duration = time.time() - t_epoch_start
+        print(f"Global Epoch {epoch}/{global_epochs} | Mean Reconstruction Loss: {avg_loss:.4f} | Duration: {epoch_duration:.2f}s")
+
+    # --- PASS 2: FROZEN INDUCTIVE INFERENCE FOR ALL WINDOWS (TRAIN, VAL, TEST) ---
+    print("\n--- Executing Pass 2: Frozen Inductive Feature Extraction (All Windows) ---")
+    print("Freezing GAE parameters. Zero gradient updates. Projecting all windows into aligned latent space...")
+    model.eval()
 
     emb_cols = [f"emb_{i}" for i in range(embedding_dim)]
+    extracted_records = []
 
-    print("\nProcessing sequential temporal representation learning...")
-    for idx, pt_file in enumerate(subgraph_files, 1):
-        t_win_start = time.time()
-        data = torch.load(pt_file, weights_only=False)
+    with torch.no_grad():
+        for idx, pt_file in enumerate(subgraph_files, 1):
+            t_win_start = time.time()
+            data = torch.load(pt_file, weights_only=False)
+            x = data.x.to(device)
+            pos_edge_index = data.edge_index.to(device)
 
-        # Train GAE and compute edge-level representations
-        anomaly_scores, edge_embeddings = train_gae_on_subgraph(
-            model=model,
-            optimizer=optimizer,
-            data=data,
-            device=device,
-            epochs=epochs_per_window
-        )
+            # Inductive encoding with frozen weights
+            z = model.encode(x, pos_edge_index)
 
-        win_id = data.window_id
-        tx_ids = data.edge_tx_id
-        num_edges = len(tx_ids)
+            src = pos_edge_index[0]
+            dst = pos_edge_index[1]
+            z_src = z[src]
+            z_dst = z[dst]
 
-        # Build window DataFrame
-        win_df = pd.DataFrame(edge_embeddings, columns=emb_cols)
-        win_df.insert(0, 'TxID', tx_ids)
-        win_df.insert(1, 'window_id', win_id)
-        win_df.insert(2, 'anomaly_score', anomaly_scores)
+            # 1. Edge Reconstruction Anomaly Score: 1.0 - sigma(z_u^T * z_v)
+            dot_product = torch.sum(z_src * z_dst, dim=-1)
+            reconstructed_prob = torch.sigmoid(dot_product)
+            anomaly_score = (1.0 - reconstructed_prob).cpu().numpy()
 
-        extracted_records.append(win_df)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        elapsed = time.time() - t_win_start
+            # 2. Structural Edge Embedding via Hadamard Product: z_u (*) z_v
+            edge_embedding = (z_src * z_dst).cpu().numpy()
 
-        if idx <= 5 or idx % 5 == 0 or idx == len(subgraph_files):
-            mean_anomaly = float(np.mean(anomaly_scores))
-            print(f"Window {win_id:03d}/{len(subgraph_files):03d} | "
-                  f"Edges: {num_edges:,} | Mean Anomaly Score: {mean_anomaly:.4f} | "
-                  f"Duration: {elapsed:.2f}s")
+            win_id = data.window_id
+            tx_ids = data.edge_tx_id
+            num_edges = len(tx_ids)
+
+            win_df = pd.DataFrame(edge_embedding, columns=emb_cols)
+            win_df.insert(0, 'TxID', tx_ids)
+            win_df.insert(1, 'window_id', win_id)
+            win_df.insert(2, 'anomaly_score', anomaly_score)
+
+            extracted_records.append(win_df)
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            elapsed = time.time() - t_win_start
+            split_tag = "TRAIN" if win_id <= num_train_windows else "HELD-OUT"
+            if idx <= 5 or idx % 5 == 0 or idx == total_windows:
+                mean_anomaly = float(np.mean(anomaly_score))
+                print(f"Window {win_id:03d}/{total_windows:03d} [{split_tag:8s}] | "
+                      f"Edges: {num_edges:,} | Mean Anomaly: {mean_anomaly:.4f} | "
+                      f"Duration: {elapsed:.2f}s")
 
     print("\nConcatenating extracted features across all temporal windows...")
     df_all_features = pd.concat(extracted_records, ignore_index=True)
@@ -138,15 +150,15 @@ def run_unsupervised_gae_pipeline(
     total_time = time.time() - total_start_time
     file_size_mb = os.path.getsize(output_features_csv) / (1024 * 1024)
 
-    print("___STAGE 3 SUMMARY REPORT___")
-    print(f"Total Subgraphs Processed : {len(subgraph_files)}")
-    print(f"Total Edge Instances      : {len(df_all_features):,} rows (including 50% overlap)")
-    print(f"Unique Transactions (TxID): {df_all_features['TxID'].nunique():,}")
-    print(f"Output Feature Dimension  : {df_all_features.shape[1]} columns (1 Score + {embedding_dim} Embeddings)")
-    print(f"File Size                 : {file_size_mb:.2f} MB")
-    print(f"Total Computation Time    : {total_time:.2f} seconds ({total_time/60:.2f} minutes)")
-    print(f"Target Output Path        : {output_features_csv}")
-    print("Stage 3 completed. Ready for Stage 4: Feature Fusion & Aggregation.\n")
+    print("\n___STAGE 3 SUMMARY REPORT (TWO-PASS INDUCTIVE GAE)___")
+    print(f"Total Extracted Edge Records  : {len(df_all_features):,} rows (including 50% overlap)")
+    print(f"Unique Transactions Tracked   : {df_all_features['TxID'].nunique():,} TxIDs")
+    print(f"Output Feature File           : {output_features_csv}")
+    print(f"Feature Dimensions Generated  : 1 anomaly score + {embedding_dim} latent embeddings (17 graph features)")
+    print(f"Mean Graph Anomaly Score      : {df_all_features['anomaly_score'].mean():.4f}")
+    print(f"Extracted CSV File Size       : {file_size_mb:.2f} MB")
+    print(f"Total Stage 3 Processing Time : {total_time:.2f} seconds")
+    print("Stage 3 completed successfully. Latent space coordinates strictly aligned.\n")
 
 if __name__ == "__main__":
-    run_unsupervised_gae_pipeline()
+    run_two_pass_inductive_gae()

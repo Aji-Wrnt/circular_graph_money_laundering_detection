@@ -1,9 +1,9 @@
-Transaction_Volume,Static_Graph_Memory_MB,TW_GAE_Memory_MB,Static_Status
-25000,1121.88,754.6,Success (0.81s)
-50000,1156.27,754.6,Success (0.26s)
-100000,1218.5,754.6,Success (0.51s)
-200000,1329.38,754.6,Success (1.04s)
-350000,1466.62,754.6,Success (1.86s)
-500000,1566.03,754.6,Success (2.44s)
-750000,1736.41,754.6,Success (3.75s)
-1000000,1878.72,754.6,Success (4.52s)
+Transaction_Volume,Static_Graph_Memory_MB,TW_GAE_Memory_MB,Static_Status,TW_GAE_Status
+25000,788.73,675.76,Success (1.02s),Success (0.34s)
+50000,823.79,710.99,Success (1.04s),Success (0.36s)
+100000,893.66,775.87,Success (1.26s),Success (0.56s)
+200000,1027.76,889.58,Success (1.82s),Success (0.96s)
+350000,1214.39,1040.43,Success (2.53s),Success (1.75s)
+500000,1352.97,1089.61,Success (3.50s),Success (2.52s)
+750000,1593.18,1174.89,Success (4.97s),Success (4.42s)
+1000000,1813.63,1258.28,Success (5.71s),Success (6.17s)

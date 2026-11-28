@@ -1,5 +1,6 @@
 import os
 import time
+import shutil
 import psutil
 import numpy as np
 import pandas as pd
@@ -22,7 +23,7 @@ def get_peak_ram_mb():
     process = psutil.Process()
     return round(process.memory_info().rss / (1024 * 1024), 2)
 
-def find_calibrated_threshold(y_true, y_probs, min_recall=0.15):
+def find_calibrated_threshold(y_true, y_probs, min_recall=0.10):
     """
     Finds optimal decision threshold on validation set.
     Enforces a minimum recall constraint to prevent extreme tail overfitting.
@@ -62,16 +63,18 @@ def prepare_features(df):
     print("Preparing 14 tabular features and GAE graph features...")
     ts = pd.to_datetime(df["Timestamp"], format="mixed")
     
-    # 1. Temporal calendar features
+    # 1. Temporal calendar features (Strictly cyclical, excluding 'day' to avoid shortcuts)
     df["hour"] = ts.dt.hour
     df["minute"] = ts.dt.minute
-    df["day"] = ts.dt.day
     df["dayofweek"] = ts.dt.dayofweek
 
-    # 2. Transaction magnitude features
-    df["log_amount_paid"] = np.log1p(df["Amount Paid"].astype(float))
-    df["log_amount_received"] = np.log1p(df["Amount Received"].astype(float))
+    # 2. Transaction magnitude features & flow ratio
+    amt_paid = df["Amount Paid"].astype(float)
+    amt_received = df["Amount Received"].astype(float)
+    df["log_amount_paid"] = np.log1p(amt_paid)
+    df["log_amount_received"] = np.log1p(amt_received)
     df["amount_diff"] = df["log_amount_paid"] - df["log_amount_received"]
+    df["flow_ratio"] = (amt_received + 1e-4) / (amt_paid + 1e-4)
 
     # 3. Entity interaction flags
     df["currency_mismatch"] = (df["Receiving Currency"] != df["Payment Currency"]).astype(int)
@@ -85,7 +88,7 @@ def prepare_features(df):
         df[col + "_code"] = pd.Categorical(df[col]).codes
 
     tabular_cols = [
-        "hour", "minute", "day", "dayofweek",
+        "hour", "minute", "dayofweek", "flow_ratio",
         "log_amount_paid", "log_amount_received", "amount_diff",
         "currency_mismatch", "same_bank",
         "From Bank_code", "To Bank_code",
@@ -150,6 +153,12 @@ def save_ablation_plots(df_results, feature_importances, m4_cols, out_dir="repor
     plt.savefig(fig5_path, dpi=300)
     plt.close()
 
+    # Mirror copy to presentation_materials
+    pres_dir = "presentation_materials"
+    if os.path.exists(pres_dir):
+        shutil.copy(fig4_path, os.path.join(pres_dir, "04_ablation_performance_comparison.png"))
+        shutil.copy(fig5_path, os.path.join(pres_dir, "05_top_feature_importances.png"))
+
     print(f"Saved IEEE evaluation figures to {fig4_path} and {fig5_path}")
 
 def run_stage5_ablation_study(
@@ -180,11 +189,11 @@ def run_stage5_ablation_study(
     print(f"Chronological Split: Train={idx_train_end:,} | Val={idx_val_end - idx_train_end:,} | Test={n_total - idx_val_end:,}")
     print(f"Fraud Distribution : Train={int(y_train.sum())} | Val={int(y_val.sum())} | Test={int(y_test.sum())}")
 
-    # 2. Balanced Training Sampling (1:20 ratio: 157 fraud + ~3,140 normal)
+    # 2. Balanced Training Sampling (1:50 representative ratio)
     pos_train_indices = np.where(y_train == 1)[0]
     neg_train_indices = np.where(y_train == 0)[0]
     rng = np.random.default_rng(42)
-    sample_size = min(len(neg_train_indices), len(pos_train_indices) * 20)
+    sample_size = min(len(neg_train_indices), len(pos_train_indices) * 50)
     sampled_neg = rng.choice(neg_train_indices, size=sample_size, replace=False)
     balanced_train_indices = np.concatenate([pos_train_indices, sampled_neg])
     rng.shuffle(balanced_train_indices)
@@ -192,7 +201,7 @@ def run_stage5_ablation_study(
     y_train_balanced = y_train[balanced_train_indices]
     print(f"Training on balanced set: {len(balanced_train_indices):,} rows ({len(pos_train_indices)} fraud, {len(sampled_neg)} normal)")
 
-    # 3. Define 4-Tier Feature Sets
+    # 3. Define 4-Tier Feature Sets (14 Tabular, 15 Tab+Anomaly, 30 Tab+Emb, 31 Full Hybrid)
     m1_cols = tabular_cols
     m2_cols = tabular_cols + anomaly_col
     m3_cols = tabular_cols + emb_cols
@@ -217,7 +226,7 @@ def run_stage5_ablation_study(
         X_val_sub = df[feature_cols].iloc[idx_train_end:idx_val_end].values.astype(np.float32)
         X_test_sub = df[feature_cols].iloc[idx_val_end:].values.astype(np.float32)
 
-        # Train Random Forest
+        # Train Random Forest with balanced subsampling
         t0 = time.time()
         rf = RandomForestClassifier(
             n_estimators=150,
@@ -231,7 +240,7 @@ def run_stage5_ablation_study(
 
         # Calibration on 15% Validation Set (Robust F1 with min_recall constraint)
         val_probs = rf.predict_proba(X_val_sub)[:, 1]
-        calibrated_threshold = find_calibrated_threshold(y_val, val_probs, min_recall=0.15)
+        calibrated_threshold = find_calibrated_threshold(y_val, val_probs, min_recall=0.10)
 
         # Inference on 15% Test Set with Latency Benchmarking
         t_lat_start = time.perf_counter()
@@ -279,7 +288,7 @@ def run_stage5_ablation_study(
     print(df_results[["Model", "Features_Count", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC", "Peak_RAM_MB"]].to_string(index=False))
     
     m1_f1 = df_results.loc[0, "F1_Score"]
-    m2_f1 = df_results.loc[1, "F1_Score"]
+    m4_f1 = df_results.loc[3, "F1_Score"]
     m1_pr = df_results.loc[0, "PR_AUC"]
     m4_pr = df_results.loc[3, "PR_AUC"]
     m4_roc = df_results.loc[3, "ROC_AUC"]
@@ -287,9 +296,10 @@ def run_stage5_ablation_study(
 
     print(f"\nNet ROC-AUC Gain (M4 vs M1) : {(m4_roc - m1_roc) * 100:+.2f}% points (Peak: {m4_roc:.4f})")
     print(f"Net PR-AUC Gain (M4 vs M1)  : {(m4_pr - m1_pr) * 100:+.2f}% points")
+    print(f"Net F1-Score Gain (M4 vs M1): {(m4_f1 - m1_f1) * 100:+.2f}% points")
     print(f"Metrics CSV Saved Path      : {metrics_out_csv}")
     print(f"Total Stage 5 Runtime       : {time.time() - t_start_total:.2f} seconds")
-    print("Stage 5 completed. Full Two-Stage Hybrid evaluation finished.")
+    print("Stage 5 completed. Full Two-Stage Hybrid evaluation finished.\n")
 
 if __name__ == "__main__":
     run_stage5_ablation_study()

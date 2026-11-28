@@ -1,6 +1,6 @@
 import os
 import time
-import pandas as pd
+import polars as pl
 
 def run_feature_fusion(
     tabular_csv="data/processed/ibm_aml_sliced_1m.csv",
@@ -16,28 +16,29 @@ def run_feature_fusion(
         raise FileNotFoundError(f"GAE features file not found: {gae_features_csv}")
 
     print(f"Reading GAE extracted features from {gae_features_csv}...")
-    df_gae = pd.read_csv(gae_features_csv, sep=';')
+    df_gae = pl.read_csv(gae_features_csv, separator=';')
     raw_gae_rows = len(df_gae)
 
     emb_cols = [col for col in df_gae.columns if col.startswith("emb_")]
-    agg_rules = {"anomaly_score": "max"}
-    for col in emb_cols:
-        agg_rules[col] = "mean"
 
-    print("Aggregating overlapping window instances per TxID (max anomaly score, mean embeddings)...")
-    df_gae_unique = df_gae.groupby("TxID", as_index=False).agg(agg_rules)
+    print("Aggregating overlapping window instances per TxID (pessimistic max anomaly score, mean embeddings)...")
+    agg_exprs = [pl.col("anomaly_score").max().alias("anomaly_score")]
+    for col in emb_cols:
+        agg_exprs.append(pl.col(col).mean().alias(col))
+
+    df_gae_unique = df_gae.group_by("TxID").agg(agg_exprs)
     del df_gae
 
     print(f"Reading original tabular transactions from {tabular_csv}...")
-    df_tab = pd.read_csv(tabular_csv, sep=';')
+    df_tab = pl.read_csv(tabular_csv, separator=';')
 
     print("Merging tabular features with aggregated graph features on TxID...")
-    df_fused = pd.merge(df_tab, df_gae_unique, on="TxID", how="inner")
+    df_fused = df_tab.join(df_gae_unique, on="TxID", how="inner")
     del df_tab, df_gae_unique
 
     os.makedirs(os.path.dirname(output_fused_csv), exist_ok=True)
     print(f"Saving fused dataset to {output_fused_csv}...")
-    df_fused.to_csv(output_fused_csv, sep=';', index=False)
+    df_fused.write_csv(output_fused_csv, separator=';')
 
     elapsed = time.time() - start_time
     file_size_mb = os.path.getsize(output_fused_csv) / (1024 * 1024)
@@ -51,7 +52,7 @@ def run_feature_fusion(
     print(f"Output File Size          : {file_size_mb:.2f} MB")
     print(f"Computation Time          : {elapsed:.2f} seconds")
     print(f"Saved Path                : {output_fused_csv}")
-    print("Stage 4 completed. Ready for Stage 5 (Random Forest Classification).")
+    print("Stage 4 completed. Ready for Stage 5 (Random Forest Classification).\n")
 
 if __name__ == "__main__":
     run_feature_fusion()
