@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 import json
@@ -31,7 +32,8 @@ class GraphSAGEEncoder(torch.nn.Module):
 
 def measure_process_peak_memory():
     process = psutil.Process()
-    ram_mb = process.memory_info().rss / (1024 * 1024)
+    mem = process.memory_info()
+    ram_mb = getattr(mem, "peak_wset", mem.rss) / (1024 * 1024)
     vram_mb = torch.cuda.max_memory_allocated() / (1024 * 1024) if torch.cuda.is_available() else 0.0
     return ram_mb, vram_mb, (ram_mb + vram_mb)
 
@@ -79,62 +81,88 @@ def worker_measure_static(csv_path, scale):
     except Exception as e:
         return {"status": f"Error: {str(e)}", "peak_total_mb": None, "ram_mb": None, "vram_mb": None}
 
+def _encode_tw_window(sub, model, device):
+    nodes = pd.concat([sub['From_Node'], sub['To_Node']]).unique()
+    node2idx = {node: idx for idx, node in enumerate(nodes)}
+    num_nodes = len(nodes)
+
+    src = sub['From_Node'].map(node2idx).values
+    dst = sub['To_Node'].map(node2idx).values
+    edge_index = torch.tensor(np.vstack([src, dst]), dtype=torch.long).to(device)
+
+    in_deg = np.bincount(dst, minlength=num_nodes).astype(np.float32)
+    out_deg = np.bincount(src, minlength=num_nodes).astype(np.float32)
+    amt = sub['Amount Paid'].values.astype(np.float32)
+    amt_in = np.bincount(dst, weights=amt, minlength=num_nodes)
+    amt_out = np.bincount(src, weights=amt, minlength=num_nodes)
+    amt_in_log = np.log1p(amt_in)
+    amt_out_log = np.log1p(amt_out)
+    net_flow = amt_in_log - amt_out_log
+    flow_ratio = amt_in_log / (amt_out_log + 1e-4)
+    x_raw = np.column_stack([in_deg, out_deg, amt_in_log, amt_out_log, net_flow, flow_ratio])
+    x_dev = torch.tensor(x_raw, dtype=torch.float32).to(device)
+
+    with torch.no_grad():
+        z = model.encode(x_dev, edge_index)
+
+    del x_dev, edge_index, z
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
 def worker_measure_tw_gae(csv_path, scale):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    df_slice = pd.read_csv(csv_path, sep=';', nrows=scale)
-    df_slice['Timestamp'] = pd.to_datetime(df_slice['Timestamp'], format='mixed')
-    
-    waktu_mulai = df_slice['Timestamp'].min()
-    waktu_akhir = df_slice['Timestamp'].max()
     w_len = timedelta(minutes=60)
     w_stride = timedelta(minutes=30)
-    
+
     encoder = GraphSAGEEncoder(in_channels=6, hidden_channels=32, out_channels=16).to(device)
     model = GAE(encoder).to(device)
     model.eval()
 
     t0 = time.time()
-    waktu_saat_ini = waktu_mulai
     max_total_mb = 0.0
+    waktu_saat_ini = None
+    buffer_df = pd.DataFrame()
+    max_ts_seen = None
 
-    while waktu_saat_ini < waktu_akhir:
-        batas_akhir = waktu_saat_ini + w_len
-        mask = (df_slice['Timestamp'] >= waktu_saat_ini) & (df_slice['Timestamp'] < batas_akhir)
-        sub = df_slice[mask]
+    usecols = ['Timestamp', 'From_Node', 'To_Node', 'Amount Paid']
+    chunk_iter = pd.read_csv(csv_path, sep=';', usecols=usecols, nrows=scale, chunksize=25000)
 
-        if len(sub) >= 3:
-            nodes = pd.concat([sub['From_Node'], sub['To_Node']]).unique()
-            node2idx = {node: idx for idx, node in enumerate(nodes)}
-            num_nodes = len(nodes)
+    for chunk in chunk_iter:
+        chunk['Timestamp'] = pd.to_datetime(chunk['Timestamp'], format='mixed')
+        if waktu_saat_ini is None:
+            waktu_saat_ini = chunk['Timestamp'].min()
+        buffer_df = chunk if buffer_df.empty else pd.concat([buffer_df, chunk], ignore_index=True)
+        max_ts_seen = buffer_df['Timestamp'].max()
 
-            src = sub['From_Node'].map(node2idx).values
-            dst = sub['To_Node'].map(node2idx).values
-            edge_index = torch.tensor(np.vstack([src, dst]), dtype=torch.long).to(device)
+        # Process all complete windows whose end boundary has been reached in the stream
+        while waktu_saat_ini + w_len <= max_ts_seen:
+            batas_akhir = waktu_saat_ini + w_len
+            mask = (buffer_df['Timestamp'] >= waktu_saat_ini) & (buffer_df['Timestamp'] < batas_akhir)
+            sub = buffer_df[mask]
+            if len(sub) >= 3:
+                _encode_tw_window(sub, model, device)
+                _, _, cur_total_mb = measure_process_peak_memory()
+                if cur_total_mb > max_total_mb:
+                    max_total_mb = cur_total_mb
 
-            in_deg = np.bincount(dst, minlength=num_nodes).astype(np.float32)
-            out_deg = np.bincount(src, minlength=num_nodes).astype(np.float32)
-            amt = sub['Amount Paid'].values.astype(np.float32)
-            amt_in = np.bincount(dst, weights=amt, minlength=num_nodes)
-            amt_out = np.bincount(src, weights=amt, minlength=num_nodes)
-            amt_in_log = np.log1p(amt_in)
-            amt_out_log = np.log1p(amt_out)
-            net_flow = amt_in_log - amt_out_log
-            flow_ratio = amt_in_log / (amt_out_log + 1e-4)
-            x_raw = np.column_stack([in_deg, out_deg, amt_in_log, amt_out_log, net_flow, flow_ratio])
-            x_dev = torch.tensor(x_raw, dtype=torch.float32).to(device)
+            waktu_saat_ini += w_stride
+            buffer_df = buffer_df[buffer_df['Timestamp'] >= waktu_saat_ini]
+            gc.collect()
 
-            with torch.no_grad():
-                z = model.encode(x_dev, edge_index)
-            
-            _, _, cur_total_mb = measure_process_peak_memory()
-            if cur_total_mb > max_total_mb:
-                max_total_mb = cur_total_mb
+    # Flush remaining tail windows
+    if max_ts_seen is not None:
+        while waktu_saat_ini < max_ts_seen:
+            batas_akhir = waktu_saat_ini + w_len
+            mask = (buffer_df['Timestamp'] >= waktu_saat_ini) & (buffer_df['Timestamp'] < batas_akhir)
+            sub = buffer_df[mask]
+            if len(sub) >= 3:
+                _encode_tw_window(sub, model, device)
+                _, _, cur_total_mb = measure_process_peak_memory()
+                if cur_total_mb > max_total_mb:
+                    max_total_mb = cur_total_mb
 
-            del x_dev, edge_index, z
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        waktu_saat_ini += w_stride
+            waktu_saat_ini += w_stride
+            buffer_df = buffer_df[buffer_df['Timestamp'] >= waktu_saat_ini]
 
     ram_mb, vram_mb, total_mb = measure_process_peak_memory()
     elapsed = time.time() - t0

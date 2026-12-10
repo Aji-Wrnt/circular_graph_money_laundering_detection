@@ -28,6 +28,7 @@ class GraphSAGEEncoder(torch.nn.Module):
 def run_two_pass_inductive_gae(
     subgraph_dir="data/processed/subgraphs",
     output_features_csv="data/processed/gae_extracted_features.csv",
+    tabular_csv="data/processed/ibm_aml_sliced_1m.csv",
     train_ratio=0.70,
     global_epochs=5,
     learning_rate=0.002,
@@ -44,14 +45,36 @@ def run_two_pass_inductive_gae(
     if total_windows == 0:
         raise FileNotFoundError(f"No subgraph files (.pt) found in: {subgraph_dir}")
 
-    # Strict chronological partition: Pass 1 training strictly on the first 70% of windows
-    num_train_windows = max(1, int(total_windows * train_ratio))
-    train_files = subgraph_files[:num_train_windows]
-    eval_files = subgraph_files[num_train_windows:]
+    # Strict chronological partition aligned with Stage 5's 70% transaction-row boundary:
+    # Pass 1 trains ONLY on windows whose entire interval ends at or before the 70% row timestamp cutoff.
+    if os.path.exists(tabular_csv):
+        df_ts = pd.read_csv(tabular_csv, sep=';', usecols=['Timestamp'])
+        cutoff_idx = int(len(df_ts) * train_ratio)
+        train_cutoff_ts = pd.to_datetime(df_ts.iloc[cutoff_idx]['Timestamp'], format='mixed')
+        train_files = []
+        eval_files = []
+        for pt_file in subgraph_files:
+            meta_pt = torch.load(pt_file, weights_only=False)
+            win_end = pd.to_datetime(meta_pt.end_time, format='mixed')
+            if win_end <= train_cutoff_ts:
+                train_files.append(pt_file)
+            else:
+                eval_files.append(pt_file)
+        if not train_files:
+            train_files = subgraph_files[:1]
+            eval_files = subgraph_files[1:]
+        print(f"Aligned Train Cutoff Timestamp (70% row boundary): {train_cutoff_ts}")
+    else:
+        num_train_windows = max(1, int(total_windows * train_ratio))
+        train_files = subgraph_files[:num_train_windows]
+        eval_files = subgraph_files[num_train_windows:]
+
+    train_file_set = set(train_files)
+    num_train_windows = len(train_files)
 
     print(f"Total Temporal Windows        : {total_windows}")
-    print(f"Pass 1 Train Windows (First 70%): {len(train_files)} (Window 001 to {len(train_files):03d})")
-    print(f"Held-out Val/Test Windows (30%): {len(eval_files)} (Window {len(train_files)+1:03d} to {total_windows:03d})")
+    print(f"Pass 1 Train Windows (Strict) : {num_train_windows} (Window 001 to {num_train_windows:03d})")
+    print(f"Held-out Val/Test Windows     : {len(eval_files)} (Window {num_train_windows+1:03d} to {total_windows:03d})")
     print(f"Global Training Epochs        : {global_epochs}")
     print(f"Learning Rate                 : {learning_rate}")
     print(f"Embedding Latent Dimension    : {embedding_dim}")
@@ -133,7 +156,7 @@ def run_two_pass_inductive_gae(
                 torch.cuda.empty_cache()
 
             elapsed = time.time() - t_win_start
-            split_tag = "TRAIN" if win_id <= num_train_windows else "HELD-OUT"
+            split_tag = "TRAIN" if pt_file in train_file_set else "HELD-OUT"
             if idx <= 5 or idx % 5 == 0 or idx == total_windows:
                 mean_anomaly = float(np.mean(anomaly_score))
                 print(f"Window {win_id:03d}/{total_windows:03d} [{split_tag:8s}] | "

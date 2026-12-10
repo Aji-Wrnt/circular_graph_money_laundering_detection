@@ -5,7 +5,8 @@ import polars as pl
 def run_feature_fusion(
     tabular_csv="data/processed/ibm_aml_sliced_1m.csv",
     gae_features_csv="data/processed/gae_extracted_features.csv",
-    output_fused_csv="data/processed/ibm_aml_fused_features.csv"
+    output_fused_csv="data/processed/ibm_aml_fused_features.csv",
+    pool_mode="max"
 ):
     print("Starting Stage 4: Feature Fusion and Overlap Aggregation")
     start_time = time.time()
@@ -21,10 +22,13 @@ def run_feature_fusion(
 
     emb_cols = [col for col in df_gae.columns if col.startswith("emb_")]
 
-    print("Aggregating overlapping window instances per TxID (pessimistic max anomaly score, mean embeddings)...")
+    print(f"Aggregating overlapping window instances per TxID (pool_mode={pool_mode}, matching Flowchart Max-Pooling)...")
     agg_exprs = [pl.col("anomaly_score").max().alias("anomaly_score")]
     for col in emb_cols:
-        agg_exprs.append(pl.col(col).mean().alias(col))
+        if pool_mode == "max":
+            agg_exprs.append(pl.col(col).max().alias(col))
+        else:
+            agg_exprs.append(pl.col(col).mean().alias(col))
 
     df_gae_unique = df_gae.group_by("TxID").agg(agg_exprs)
     del df_gae
@@ -32,8 +36,8 @@ def run_feature_fusion(
     print(f"Reading original tabular transactions from {tabular_csv}...")
     df_tab = pl.read_csv(tabular_csv, separator=';')
 
-    print("Merging tabular features with aggregated graph features on TxID...")
-    df_fused = df_tab.join(df_gae_unique, on="TxID", how="inner")
+    print("Merging tabular features with aggregated graph features on TxID (preserving chronological order)...")
+    df_fused = df_tab.join(df_gae_unique, on="TxID", how="inner", maintain_order="left").sort("TxID")
     del df_tab, df_gae_unique
 
     os.makedirs(os.path.dirname(output_fused_csv), exist_ok=True)

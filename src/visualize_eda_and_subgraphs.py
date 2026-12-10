@@ -2,6 +2,7 @@ import os
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 import networkx as nx
 import torch
 from torch_geometric.data import Data
@@ -39,16 +40,19 @@ def generate_figure1_temporal_distribution(csv_path="data/processed/ibm_aml_slic
     color_total = '#1f77b4'
     color_illicit = '#d62728'
 
-    # Bar plot for total transactions
-    ax1.bar(hourly.index, hourly['total_tx'], color=color_total, alpha=0.6, label='Normal Transactions', width=0.8)
-    ax1.set_xlabel('Timeline Interval (1-Hour Timesteps)')
+    # Bar plot for total transactions (using actual timestamps on x-axis)
+    bar_width_days = 1.0 / 24.0 * 0.8
+    ax1.bar(hourly['Timestamp'], hourly['total_tx'], color=color_total, alpha=0.6, label='Normal Transactions', width=bar_width_days)
+    ax1.set_xlabel('Timestamp (1-Hour Intervals)')
     ax1.set_ylabel('Total Transaction Volume', color=color_total)
     ax1.tick_params(axis='y', labelcolor=color_total)
+    ax1.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
+    fig.autofmt_xdate(rotation=25)
     ax1.grid(True, linestyle='--', alpha=0.3)
 
     # Twin axis for illicit cases
     ax2 = ax1.twinx()
-    ax2.plot(hourly.index, hourly['illicit_tx'], color=color_illicit, linewidth=2, marker='o', markersize=3, label='Illicit (Money Laundering)')
+    ax2.plot(hourly['Timestamp'], hourly['illicit_tx'], color=color_illicit, linewidth=2, marker='o', markersize=3, label='Illicit (Money Laundering)')
     ax2.set_ylabel('Confirmed Laundering Cases', color=color_illicit)
     ax2.tick_params(axis='y', labelcolor=color_illicit)
 
@@ -78,7 +82,7 @@ def generate_figure2_window_statistics(meta_csv="data/processed/subgraphs_metada
     ax1.plot(df_meta['window_id'], df_meta['num_nodes'], color='#1f77b4', marker='o', markersize=4, label='Nodes (Accounts)')
     ax1.set_ylabel('Count (Log Scale)')
     ax1.set_yscale('log')
-    ax1.set_title('Figure 2: Micro-Subgraph Characteristics across 42 Overlapping Windows (50% Overlap)')
+    ax1.set_title(f'Figure 2: Micro-Subgraph Characteristics across {len(df_meta)} Overlapping Windows (50% Overlap)')
     ax1.grid(True, linestyle='--', alpha=0.3)
     ax1.legend(loc='upper right')
 
